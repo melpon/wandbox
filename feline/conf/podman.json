@@ -7,6 +7,6 @@
     "nofile": 1024,
     "data": 1073741824,
     "fsize": 20971520,
-    "nproc": 128,
+    "nproc": 1024,
     "max_output_bytes": 131072
 }
