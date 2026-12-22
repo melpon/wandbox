@@ -105,24 +105,9 @@ impl PodmanConfig {
     }
 }
 
-pub fn with_podman(
-    config: &PodmanConfig,
-    program: &str,
-    args: &[String],
-    cidfile: Option<&Path>,
-) -> Command {
-    // $ nice -- \
-    //     podman run --rm --init -i [--cidfile path] \
-    //     -v src:dst:ro -v src2:dst2 --workdir dst2 \
-    //     --ulimit cpu=30 --ulimit nofile=1024 \
-    //     --ulimit ... \
-    //     $image $program $args
-    let podman_program: &str = "nice";
-    let podman_args: [&str; 3] = ["--", "podman", "run"];
-
+fn podman_run_args(config: &PodmanConfig, cidfile: Option<&Path>) -> Vec<String> {
     let mut xs: Vec<String> = vec![];
-    // podman run に渡す引数
-    xs.extend(["--rm", "--init", "-i"].map(|x| x.to_string()));
+    xs.extend(["--rm", "--init", "-i", "--network=none"].map(|x| x.to_string()));
     if let Some(cidfile) = cidfile {
         xs.push("--cidfile".to_string());
         xs.push(cidfile.to_string_lossy().into_owned());
@@ -151,6 +136,25 @@ pub fn with_podman(
             xs.extend(["--ulimit".to_string(), format!("{}={}", name, ulimit)]);
         }
     }
+
+    return xs;
+}
+
+pub fn with_podman(
+    config: &PodmanConfig,
+    program: &str,
+    args: &[String],
+    cidfile: Option<&Path>,
+) -> Command {
+    // $ nice -- \
+    //     podman run --rm --init -i --network=none [--cidfile path] \
+    //     -v src:dst:ro -v src2:dst2 --workdir dst2 \
+    //     --ulimit cpu=30 --ulimit nofile=1024 \
+    //     --ulimit ... \
+    //     $image $program $args
+    let podman_program: &str = "nice";
+    let podman_args: [&str; 3] = ["--", "podman", "run"];
+    let xs: Vec<String> = podman_run_args(config, cidfile);
 
     if log::log_enabled!(log::Level::Info) {
         let args: String = [podman_program.to_string()]
@@ -460,7 +464,15 @@ fn get_compiler<'a>(config: &'a Config, name: &str) -> Result<&'a Compiler, anyh
 pub async fn fetch_wandbox_ids(image: &str) -> Result<(String, String), anyhow::Error> {
     async fn run_id(image: &str, flag: &str) -> Result<String, anyhow::Error> {
         let output: Output = Command::new("podman")
-            .args(["run", "--rm", "--network=none", image, "id", flag, "wandbox"])
+            .args([
+                "run",
+                "--rm",
+                "--network=none",
+                image,
+                "id",
+                flag,
+                "wandbox",
+            ])
             .kill_on_drop(true)
             .output()
             .await?;
@@ -684,6 +696,12 @@ mod tests {
         vec,
     };
 
+    #[test]
+    fn test_podman_run_args_disables_network() {
+        let args: Vec<String> = podman_run_args(&PodmanConfig::new("wandbox-runner"), None);
+        assert!(args.iter().any(|arg| arg == "--network=none"));
+    }
+
     #[tokio::test]
     async fn test_with_podman() {
         let mut cmd: Command = with_podman(
@@ -694,6 +712,40 @@ mod tests {
         );
         let output: Output = cmd.output().await.unwrap();
         assert_eq!(String::from_utf8(output.stdout), Ok("Hello\n".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_with_podman_network_none() {
+        let mut cmd: Command = with_podman(
+            &PodmanConfig::new("wandbox-runner"),
+            "bash",
+            &vec![
+                "-c".to_string(),
+                r#"
+                    # lo 以外のインターフェースが無いこと
+                    ifaces=$(ls /sys/class/net)
+                    echo "ifaces:$ifaces"
+                    # 外部への接続が失敗すること
+                    if timeout 2 bash -c 'echo >/dev/tcp/1.1.1.1/53'; then
+                        echo connected
+                        exit 1
+                    fi
+                    echo blocked
+                "#
+                .to_string(),
+            ],
+            None,
+        );
+        let output: Output = cmd.output().await.unwrap();
+        let stdout: String = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("ifaces:lo"), "stdout={stdout}");
+        assert!(stdout.contains("blocked"), "stdout={stdout}");
+        assert!(!stdout.contains("connected"), "stdout={stdout}");
     }
 
     #[tokio::test]
